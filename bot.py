@@ -1,4 +1,4 @@
-"""Telegram-бот: расшифровка METAR на русском (варианты A + B) + статистика."""
+"""Telegram-бот: расшифровка METAR/TAF на русском (варианты A + B) + статистика."""
 
 import asyncio
 import logging
@@ -14,7 +14,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import FSInputFile, Message
 from dotenv import load_dotenv
 
-from metar_ru import decode_to_html, fetch_metar
+from metar_ru import decode_to_html, fetch_metar, fetch_taf, format_taf_html
 from stats import get_stats, init_db, log_request, register_user
 
 load_dotenv()
@@ -31,7 +31,8 @@ WELCOME_TEXT = (
     "• <b>Ввод кода ICAO</b> — отправьте 4-буквенный код (например, <code>URMM</code>), "
     "и я запрошу актуальный METAR.\n"
     "• <b>Готовая строка METAR</b> — вставьте сводку (например, "
-    "<code>METAR KJFK 061751Z 28008KT 10SM FEW250 22/18 A2992</code>), и я её расшифрую.\n\n"
+    "<code>METAR KJFK 061751Z 28008KT 10SM FEW250 22/18 A2992</code>), и я её расшифрую.\n"
+    "• <b>TAF по коду ICAO</b> — отправьте <code>TAF URMM</code>, и я покажу прогноз.\n\n"
     "<b>Что вы увидите в ответе:</b>\n"
     "🛫 Станция и название аэродрома\n"
     "🕐 Дата и время наблюдения (UTC)\n"
@@ -41,8 +42,8 @@ WELCOME_TEXT = (
     "🚨 Блок «Обратить внимание» с опасными явлениями\n\n"
     "<blockquote>⚠️ <b>Бот в стадии тестирования</b>\n"
     "Возможны ошибки. Буду рад вашим пожеланиям и критике:\n"
-    "👉 <b>@a_petruha</b></blockquote>\n\n"
-    "<i>Просто отправьте код ICAO или строку METAR 👇</i>"
+    "✈️ <a href=\"https://t.me/a_petruha\"><b>@a_petruha</b></a></blockquote>\n\n"
+    "<i>Просто отправьте код ICAO, строку METAR или <code>TAF код</code> 👇</i>"
 )
 
 
@@ -92,6 +93,25 @@ async def handle_message(message: Message) -> None:
     user = message.from_user
     if user:
         register_user(user.id, user.username, user.first_name)
+
+    # TAF по коду ICAO: "TAF URMM"
+    m = re.fullmatch(r"TAF\s+([A-Za-z]{4})", text, re.IGNORECASE)
+    if m:
+        icao = m.group(1).upper()
+        await message.answer(f"Запрашиваю TAF для {icao}…")
+        raw, station_name, err = await fetch_taf(icao)
+        if not raw:
+            await message.answer(err or f"Не удалось получить TAF для {icao}.")
+            return
+        if user:
+            log_request(user.id, "taf", icao)
+        result = format_taf_html(raw, station_name)
+        await message.answer(
+            f"{result}\n\n"
+            f"<i>Сырой TAF:</i>\n<code>{html.quote(raw)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     # Вариант B: 4-буквенный код ICAO
     if re.fullmatch(r"[A-Za-z]{4}", text):

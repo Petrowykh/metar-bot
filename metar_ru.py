@@ -1,4 +1,4 @@
-"""Русское описание METAR/SPECI.
+"""Русское описание METAR/SPECI/TAF.
 Справочник: SKYNAV (METAR.pdf) + схема состояния ВПП (R12/620142).
 """
 
@@ -225,13 +225,11 @@ def parse_raw_metar(text: str) -> dict:
                 i += 1
                 continue
 
-        # VV/// — вертикальная видимость не определена
         if tok == "VV///":
             out["clouds"].append({"cover": "VV", "altitude_ft": None, "type": None})
             i += 1
             continue
 
-        # .../// — нижняя граница ниже уровня аэродрома (горный аэродром)
         if tok == "...///":
             out["clouds"].append({"cover": "...", "altitude_ft": None, "type": None})
             i += 1
@@ -280,7 +278,6 @@ def parse_raw_metar(text: str) -> dict:
 
         i += 1
 
-    # QBB в ремарках: QBB080 → 80 метров
     for tok in out["remarks"]:
         m = re.fullmatch(r"QBB(\d{3})", tok)
         if m:
@@ -293,6 +290,20 @@ def parse_raw_metar(text: str) -> dict:
 # ------------------------------------------------------------
 # Дата и время
 # ------------------------------------------------------------
+def _fmt_dt(day: int, hh: int, mm: int, now: datetime) -> str:
+    year, month = now.year, now.month
+    if day > now.day + 2:
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+    try:
+        datetime(year, month, day, hh, mm, tzinfo=timezone.utc)
+    except ValueError:
+        return f"{day:02d}.{month:02d} {hh:02d}:{mm:02d} UTC"
+    return f"{day} {MONTHS_RU[month - 1]} {hh:02d}:{mm:02d} UTC"
+
+
 def fmt_obs_time(time_str: str | None) -> str:
     if not time_str:
         return ""
@@ -301,20 +312,7 @@ def fmt_obs_time(time_str: str | None) -> str:
         return time_str
     day, hh, mm = map(int, m.groups())
     now = datetime.now(timezone.utc)
-    year, month = now.year, now.month
-
-    if day > now.day + 2:
-        month -= 1
-        if month == 0:
-            month = 12
-            year -= 1
-
-    try:
-        datetime(year, month, day, hh, mm, tzinfo=timezone.utc)
-    except ValueError:
-        return time_str
-
-    return f"{day} {MONTHS_RU[month - 1]} {year}, {hh:02d}:{mm:02d} UTC"
+    return _fmt_dt(day, hh, mm, now)
 
 
 # ------------------------------------------------------------
@@ -645,7 +643,7 @@ def check_hazards(r: dict) -> list[str]:
 
 
 # ------------------------------------------------------------
-# Текстовый вывод (для тестов / inline)
+# Текстовый вывод METAR (для тестов / inline)
 # ------------------------------------------------------------
 def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
     r = parse_raw_metar(metar_text)
@@ -698,7 +696,7 @@ def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
 
 
 # ------------------------------------------------------------
-# HTML-вывод с эмодзи (для Telegram)
+# HTML-вывод METAR (для Telegram)
 # ------------------------------------------------------------
 def decode_to_html(metar_text: str, station_name: str | None = None) -> str:
     r = parse_raw_metar(metar_text)
@@ -761,7 +759,195 @@ def decode_to_html(metar_text: str, station_name: str | None = None) -> str:
 
 
 # ------------------------------------------------------------
-# Запрос METAR из Aviation Weather Center
+# TAF: парсер, форматтер, запрос
+# ------------------------------------------------------------
+def _parse_ddhhmm(tok: str, base_day: int) -> tuple[int, int, int] | None:
+    if re.fullmatch(r"\d{6}", tok):
+        return int(tok[0:2]), int(tok[2:4]), int(tok[4:6])
+    if re.fullmatch(r"\d{4}", tok):
+        return base_day, int(tok[0:2]), int(tok[2:4])
+    return None
+
+
+def _fmt_taf_bound(tok: str, now: datetime) -> str:
+    # tok: DDhh (1606) или DDhhmm (170300)
+    if len(tok) == 6:
+        day, hh, mm = int(tok[0:2]), int(tok[2:4]), int(tok[4:6])
+    else:
+        day, hh, mm = int(tok[0:2]), int(tok[2:4]), 0
+    return _fmt_dt(day, hh, mm, now)
+
+
+def parse_taf(text: str) -> dict:
+    s = text.strip().upper()
+    s = re.sub(r"^TAF\s+(AMD\s+|COR\s+)?", "", s)
+    tokens = s.split()
+
+    out = {
+        "station": None,
+        "issue_time": None,
+        "period": None,
+        "base": [],
+        "groups": [],
+    }
+    if not tokens:
+        return out
+
+    out["station"] = tokens[0]
+    idx = 1
+
+    if idx < len(tokens) and re.fullmatch(r"\d{6}Z", tokens[idx]):
+        out["issue_time"] = tokens[idx]
+        idx += 1
+
+    if idx < len(tokens) and re.fullmatch(r"\d{4}/\d{4}", tokens[idx]):
+        out["period"] = tokens[idx]
+        idx += 1
+
+    cur_kind = None
+    cur_prob = None
+    cur_period = None
+    cur_details = []
+
+    def flush():
+        nonlocal cur_kind, cur_prob, cur_period, cur_details
+        if cur_kind is not None:
+            out["groups"].append({
+                "kind": cur_kind,
+                "prob": cur_prob,
+                "period": cur_period,
+                "details": cur_details,
+            })
+        cur_kind = None
+        cur_prob = None
+        cur_period = None
+        cur_details = []
+
+    i = idx
+    while i < len(tokens):
+        tok = tokens[i]
+
+        if tok in ("TEMPO", "BECMG"):
+            flush()
+            cur_kind = tok
+            if i + 1 < len(tokens) and re.fullmatch(r"\d{4}/\d{4}", tokens[i + 1]):
+                cur_period = tokens[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if tok in ("PROB30", "PROB40"):
+            flush()
+            cur_kind = "PROB"
+            cur_prob = tok
+            if i + 1 < len(tokens) and re.fullmatch(r"\d{4}/\d{4}", tokens[i + 1]):
+                cur_period = tokens[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if tok.startswith("PROB") and i + 1 < len(tokens) and tokens[i + 1] in ("TEMPO", "BECMG"):
+            flush()
+            cur_prob = tok
+            cur_kind = tokens[i + 1]
+            i += 2
+            if i < len(tokens) and re.fullmatch(r"\d{4}/\d{4}", tokens[i]):
+                cur_period = tokens[i]
+                i += 1
+            continue
+
+        if re.fullmatch(r"FM\d{6}", tok):
+            flush()
+            cur_kind = "FM"
+            cur_period = tok[2:]
+            i += 1
+            continue
+
+        if cur_kind is None:
+            out["base"].append(tok)
+        else:
+            cur_details.append(tok)
+        i += 1
+
+    flush()
+    return out
+
+
+def _fmt_taf_block(details: list[str], title: str) -> list[str]:
+    lines = [title]
+    if not details:
+        return lines
+    sub = parse_raw_metar(" ".join(details))
+    if sub["wind"]:
+        lines.append(f"  💨 {fmt_wind(sub['wind'])}")
+    if sub["visibility_m"] is not None:
+        lines.append(f"  👁️ {fmt_visibility(sub['visibility_m'])}")
+    elif sub["visibility_sm"] is not None:
+        lines.append(f"  👁️ Видимость: {sub['visibility_sm']} миль")
+    if sub["weather"]:
+        lines.append("  🌦️ Явления: " + ", ".join(fmt_weather(w) for w in sub["weather"]))
+    if sub["clouds"]:
+        lines.append(f"  ☁️ {fmt_clouds(sub['clouds'], sub['qbb_m'])}")
+    for w in check_hazards(sub):
+        lines.append(f"  {w}")
+    return lines
+
+
+def format_taf_html(taf_text: str, station_name: str | None = None) -> str:
+    esc = html_lib.escape
+    t = parse_taf(taf_text)
+    now = datetime.now(timezone.utc)
+    lines = []
+
+    if t["station"]:
+        title = f"🛫 <b>{esc(t['station'])}</b>"
+        if station_name:
+            title += f" — {esc(station_name)}"
+        lines.append(title)
+
+    if t["issue_time"]:
+        lines.append(f"🕐 Выдан: {esc(fmt_obs_time(t['issue_time']))}")
+
+    if t["period"]:
+        a, b = t["period"].split("/")
+        lines.append(
+            f"📅 Период: {esc(_fmt_taf_bound(a, now))} – {esc(_fmt_taf_bound(b, now))}"
+        )
+
+    lines.append("")
+    lines.append("<b>Основной прогноз:</b>")
+    for ln in _fmt_taf_block(t["base"], "  (базовый)"):
+        lines.append(esc(ln) if not ln.startswith("<b>") else ln)
+
+    for g in t["groups"]:
+        lines.append("")
+        header_parts = []
+        if g["prob"]:
+            header_parts.append(g["prob"])
+        if g["kind"] == "FM":
+            header_parts.append(f"FM {_fmt_taf_bound(g['period'], now)}")
+        else:
+            if g["period"]:
+                a, b = g["period"].split("/")
+                header_parts.append(
+                    f"{g['kind']} {_fmt_taf_bound(a, now)} – {_fmt_taf_bound(b, now)}"
+                )
+            else:
+                header_parts.append(g["kind"])
+        header = " ".join(header_parts)
+        for ln in _fmt_taf_block(g["details"], f"<b>{esc(header)}</b>"):
+            if ln.startswith("<b>") and ln.endswith("</b>"):
+                lines.append(ln)
+            else:
+                lines.append(esc(ln))
+
+    return "\n".join(lines) if lines else "TAF разобран, но полей для отображения нет."
+
+
+# ------------------------------------------------------------
+# Запрос METAR / TAF из Aviation Weather Center
 # ------------------------------------------------------------
 async def fetch_metar(icao: str) -> tuple[str | None, str | None, str | None]:
     url = "https://aviationweather.gov/api/data/metar"
@@ -788,3 +974,31 @@ async def fetch_metar(icao: str) -> tuple[str | None, str | None, str | None]:
         return None, None, "Сервис погоды временно недоступен."
     except Exception:
         return None, None, "Не удалось получить METAR."
+
+
+async def fetch_taf(icao: str) -> tuple[str | None, str | None, str | None]:
+    url = "https://aviationweather.gov/api/data/taf"
+    params = {"ids": icao, "format": "json"}
+    headers = {"User-Agent": "metar-bot/1.0 (personal project)"}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code == 204:
+                return None, None, "Нет данных TAF для этого аэродрома."
+            if resp.status_code == 404:
+                return None, None, "Аэродром не найден."
+            if resp.status_code == 429:
+                return None, None, "Слишком много запросов. Попробуйте позже."
+            resp.raise_for_status()
+            data = resp.json()
+            if not data:
+                return None, None, "Нет данных TAF для этого аэродрома."
+            item = data[0]
+            raw = item.get("rawTAF") or item.get("rawOb")
+            return raw, item.get("name"), None
+    except httpx.TimeoutException:
+        return None, None, "Превышено время ожидания ответа сервиса."
+    except httpx.HTTPError:
+        return None, None, "Сервис погоды временно недоступен."
+    except Exception:
+        return None, None, "Не удалось получить TAF."
