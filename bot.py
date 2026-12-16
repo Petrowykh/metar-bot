@@ -132,7 +132,18 @@ async def handle_message(message: Message) -> None:
 
     if user:
         log_request(user.id, "metar", text[:100])
-    result = decode_to_html(text)
+
+    # Извлекаем ICAO из строки и пробуем получить название станции
+    station_name = None
+    m = re.search(r"(?:METAR|SPECI)\s+([A-Z]{4})\b", text.upper())
+    if m:
+        icao = m.group(1)
+        # запрос только названия; можно использовать fetch_metar
+        raw_from_api, name, _ = await fetch_metar(icao)
+        if name:
+            station_name = name
+
+    result = decode_to_html(text, station_name)
     await message.answer(
         f"{result}\n\n"
         f"<i>Сырая сводка:</i>\n<code>{html.quote(text)}</code>",
