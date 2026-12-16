@@ -42,7 +42,8 @@ WELCOME_TEXT = (
     "🚨 Блок «Обратить внимание» с опасными явлениями\n\n"
     "<blockquote>⚠️ <b>Бот в стадии тестирования</b>\n"
     "Возможны ошибки. Буду рад вашим пожеланиям и критике:\n"
-    "✈️ <a href=\"https://t.me/a_petruha\"><b>@a_petruha</b></a></blockquote>\n\n"
+    "💬 Обсуждение и баги: <a href=\"https://t.me/MetarRuBotChat\"><b>@MetarRuBotChat</b></a>\n"
+    "✉️ Личные вопросы: <a href=\"https://t.me/a_petruha\"><b>@a_petruha</b></a></blockquote>\n\n"
     "<i>Просто отправьте код ICAO, строку METAR или <code>TAF код</code> 👇</i>"
 )
 
