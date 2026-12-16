@@ -1,0 +1,3 @@
+aiogram>=3.13
+atis-parser>=0.0.1
+python-dotenv>=1.0
