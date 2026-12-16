@@ -1,43 +1,111 @@
-"""Telegram-бот: расшифровка METAR на русском (варианты A + B)."""
+"""Telegram-бот: расшифровка METAR на русском (варианты A + B) + статистика."""
 
 import asyncio
 import logging
 import re
 import sys
 from os import getenv
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, html
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import FSInputFile, Message
 from dotenv import load_dotenv
 
-from metar_ru import decode_to_russian, fetch_metar
+from metar_ru import decode_to_html, fetch_metar
+from stats import get_stats, init_db, log_request, register_user
 
 load_dotenv()
 
 TOKEN = getenv("BOT_TOKEN")
 dp = Dispatcher()
 
+BANNER_PATH = Path(__file__).parent / "banner.jpg"
+
+WELCOME_TEXT = (
+    "👋 <b>Привет! Я — METAR-бот.</b>\n\n"
+    "Помогу быстро расшифровать сводку погоды на русском языке.\n\n"
+    "<b>Что я умею:</b>\n"
+    "• <b>Ввод кода ICAO</b> — отправьте 4-буквенный код (например, <code>URMM</code>), "
+    "и я запрошу актуальный METAR.\n"
+    "• <b>Готовая строка METAR</b> — вставьте сводку (например, "
+    "<code>METAR KJFK 061751Z 28008KT 10SM FEW250 22/18 A2992</code>), и я её расшифрую.\n\n"
+    "<b>Что вы увидите в ответе:</b>\n"
+    "🛫 Станция и название аэродрома\n"
+    "🕐 Дата и время наблюдения (UTC)\n"
+    "💨 Ветер, 👁️ видимость, ☁️ облачность\n"
+    "🛣️ Состояние ВПП, 🌦️ явления, 🌡️ температура, 🧭 давление\n"
+    "📈 Тренд и 📝 ремарки\n"
+    "🚨 Блок «Обратить внимание» с опасными явлениями\n\n"
+    "<blockquote>⚠️ <b>Бот в стадии тестирования</b>\n"
+    "Возможны ошибки. Буду рад вашим пожеланиям и критике:\n"
+    "👉 <b>@a_petruha</b></blockquote>\n\n"
+    "<i>Просто отправьте код ICAO или строку METAR 👇</i>"
+)
+
+
+async def send_welcome(message: Message) -> None:
+    if BANNER_PATH.exists():
+        await message.answer_photo(
+            photo=FSInputFile(BANNER_PATH),
+            caption=WELCOME_TEXT,
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await message.answer(WELCOME_TEXT, parse_mode=ParseMode.HTML)
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    user = message.from_user
+    if user:
+        register_user(user.id, user.username, user.first_name)
+    await send_welcome(message)
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message) -> None:
+    s = get_stats()
+    top = "\n".join(
+        f"• {u['username'] or u['first_name'] or 'без имени'} — {u['messages']}"
+        for u in s["top_users"]
+    ) or "—"
+    kinds = "\n".join(
+        f"• {k}: {v}" for k, v in s["by_kind"].items()
+    ) or "—"
+    text = (
+        "📊 <b>Статистика бота</b>\n\n"
+        f"👥 Пользователей: <b>{s['total_users']}</b>\n"
+        f"💬 Сообщений: <b>{s['total_messages']}</b>\n"
+        f"📨 Запросов: <b>{s['total_requests']}</b> (сегодня: {s['today_requests']})\n\n"
+        f"<b>По типу запросов:</b>\n{kinds}\n\n"
+        f"<b>Топ пользователей:</b>\n{top}"
+    )
+    await message.answer(text, parse_mode=ParseMode.HTML)
+
 
 @dp.message()
 async def handle_message(message: Message) -> None:
     text = (message.text or "").strip()
+    user = message.from_user
+    if user:
+        register_user(user.id, user.username, user.first_name)
 
     # Вариант B: 4-буквенный код ICAO
     if re.fullmatch(r"[A-Za-z]{4}", text):
         icao = text.upper()
         await message.answer(f"Запрашиваю METAR для {icao}…")
-        raw, station_name = await fetch_metar(icao)
+        raw, station_name, err = await fetch_metar(icao)
         if not raw:
-            await message.answer(
-                f"Не удалось получить METAR для {icao}.\n"
-                "Проверьте код аэродрома или попробуйте позже."
-            )
+            await message.answer(err or f"Не удалось получить METAR для {icao}.")
             return
-        result = decode_to_russian(raw, station_name)
+        if user:
+            log_request(user.id, "icao", icao)
+        result = decode_to_html(raw, station_name)
         await message.answer(
-            f"<pre>{html.quote(result)}</pre>\n"
+            f"{result}\n\n"
             f"<i>Сырая сводка:</i>\n<code>{html.quote(raw)}</code>",
             parse_mode=ParseMode.HTML,
         )
@@ -45,22 +113,21 @@ async def handle_message(message: Message) -> None:
 
     # Вариант A: строка METAR/SPECI
     if "METAR" not in text.upper() and "SPECI" not in text.upper():
-        await message.answer(
-            "Отправьте код ICAO (например, <code>URMM</code>) "
-            "или строку METAR:\n"
-            "<code>METAR KJFK 061751Z 28008KT 10SM FEW250 22/18 A2992</code>",
-            parse_mode=ParseMode.HTML,
-        )
+        await send_welcome(message)
         return
 
-    result = decode_to_russian(text)
+    if user:
+        log_request(user.id, "metar", text[:100])
+    result = decode_to_html(text)
     await message.answer(
-        f"<pre>{html.quote(result)}</pre>",
+        f"{result}\n\n"
+        f"<i>Сырая сводка:</i>\n<code>{html.quote(text)}</code>",
         parse_mode=ParseMode.HTML,
     )
 
 
 async def main() -> None:
+    init_db()
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await dp.start_polling(bot)
 

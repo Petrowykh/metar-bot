@@ -2,7 +2,10 @@
 Справочник: SKYNAV (METAR.pdf) + схема состояния ВПП (R12/620142).
 """
 
+import html as html_lib
 import re
+from datetime import datetime, timezone
+
 import httpx
 
 
@@ -100,6 +103,11 @@ TREND_DESC = {
     "BECMG": "ожидаются устойчивые изменения",
 }
 
+MONTHS_RU = [
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+]
+
 
 # ------------------------------------------------------------
 # 3. Состояние ВПП
@@ -159,7 +167,9 @@ def parse_raw_metar(text: str) -> dict:
         "dewpoint": None,
         "pressure": None,
         "trend": None,
+        "trend_details": [],
         "remarks": [],
+        "qbb_m": None,
     }
 
     if tokens:
@@ -169,13 +179,11 @@ def parse_raw_metar(text: str) -> dict:
     while i < len(tokens):
         tok = tokens[i]
 
-        # Время YYGGggZ
         if re.fullmatch(r"\d{6}Z", tok):
             out["time"] = tok
             i += 1
             continue
 
-        # Ветер
         m = re.fullmatch(r"(\d{3}|VRB)(\d{2,3})(G\d{2,3})?(KT|MPS|KMH)", tok)
         if m:
             out["wind"] = {
@@ -187,13 +195,11 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Видимость в метрах
         if re.fullmatch(r"\d{4}", tok) and out["visibility_m"] is None:
             out["visibility_m"] = 10000 if tok == "9999" else int(tok)
             i += 1
             continue
 
-        # Видимость в милях: 10SM, 3SM, 1/2SM
         m = re.fullmatch(r"(\d+)(?:/(\d+))?SM", tok)
         if m and out["visibility_sm"] is None:
             if m.group(2):
@@ -203,7 +209,6 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # RVR или состояние ВПП
         if tok.startswith("R") and "/" in tok:
             after = tok.split("/", 1)[1]
             if len(after) == 6 and after.isdigit():
@@ -213,7 +218,6 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Явления погоды
         if re.fullmatch(r"[+-]?[A-Z]{2,}", tok):
             base = tok.lstrip("+-")
             if base in COMPOUND_WEATHER or any(base.startswith(k) for k in WEATHER_CODE):
@@ -221,7 +225,18 @@ def parse_raw_metar(text: str) -> dict:
                 i += 1
                 continue
 
-        # Облачность
+        # VV/// — вертикальная видимость не определена
+        if tok == "VV///":
+            out["clouds"].append({"cover": "VV", "altitude_ft": None, "type": None})
+            i += 1
+            continue
+
+        # .../// — нижняя граница ниже уровня аэродрома (горный аэродром)
+        if tok == "...///":
+            out["clouds"].append({"cover": "...", "altitude_ft": None, "type": None})
+            i += 1
+            continue
+
         m = re.fullmatch(r"(FEW|SCT|BKN|OVC|VV)(\d{3})(CB|TCU)?", tok)
         if m:
             out["clouds"].append({
@@ -232,7 +247,6 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Температура/точка росы
         m = re.fullmatch(r"(M?\d{2})/(M?\d{2})", tok)
         if m:
             def cv(x):
@@ -243,27 +257,64 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Давление
         m = re.fullmatch(r"([QA])(\d{4})", tok)
         if m:
             out["pressure"] = {"type": m.group(1), "value": m.group(2)}
             i += 1
             continue
 
-        # Тренд
         if tok in TREND_DESC:
             out["trend"] = tok
-            i += 1
+            rest = []
+            j = i + 1
+            while j < len(tokens) and tokens[j] != "RMK":
+                rest.append(tokens[j])
+                j += 1
+            out["trend_details"] = rest
+            i = j
             continue
 
-        # RMK
         if tok == "RMK":
             out["remarks"] = tokens[i + 1:]
             break
 
         i += 1
 
+    # QBB в ремарках: QBB080 → 80 метров
+    for tok in out["remarks"]:
+        m = re.fullmatch(r"QBB(\d{3})", tok)
+        if m:
+            out["qbb_m"] = int(m.group(1))
+            break
+
     return out
+
+
+# ------------------------------------------------------------
+# Дата и время
+# ------------------------------------------------------------
+def fmt_obs_time(time_str: str | None) -> str:
+    if not time_str:
+        return ""
+    m = re.fullmatch(r"(\d{2})(\d{2})(\d{2})Z", time_str)
+    if not m:
+        return time_str
+    day, hh, mm = map(int, m.groups())
+    now = datetime.now(timezone.utc)
+    year, month = now.year, now.month
+
+    if day > now.day + 2:
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+
+    try:
+        datetime(year, month, day, hh, mm, tzinfo=timezone.utc)
+    except ValueError:
+        return time_str
+
+    return f"{day} {MONTHS_RU[month - 1]} {year}, {hh:02d}:{mm:02d} UTC"
 
 
 # ------------------------------------------------------------
@@ -295,7 +346,6 @@ def fmt_weather(code: str) -> str:
     if code in COMPOUND_WEATHER:
         desc = COMPOUND_WEATHER[code]
     else:
-        # составное из двухбуквенных кодов
         parts = []
         rest = code
         while rest:
@@ -317,13 +367,28 @@ def fmt_visibility(v_m: int) -> str:
     return f"Видимость: {v_m} м"
 
 
-def fmt_clouds(clouds) -> str:
+def fmt_clouds(clouds, qbb_m: int | None = None) -> str:
     parts = []
     for c in clouds:
+        if c["altitude_ft"] is None:
+            if c["cover"] == "VV":
+                parts.append("вертикальная видимость не определена")
+            elif c["cover"] == "...":
+                parts.append("нижняя граница ниже уровня аэродрома")
+            else:
+                parts.append(c["cover"])
+            continue
+
         cover = CLOUD_COVER.get(c["cover"], c["cover"])
-        alt = c["altitude_ft"]
+        alt_ft = c["altitude_ft"]
+        alt_m = alt_ft * 0.3048
+
+        if qbb_m is not None and c["cover"] in ("BKN", "OVC", "VV"):
+            text = f"{cover}, высота {qbb_m} м (QBB)"
+        else:
+            text = f"{cover}, высота {alt_ft} футов ({alt_m:.0f} м)"
+
         ctype = CLOUD_TYPE.get(c["type"], "") if c["type"] else ""
-        text = f"{cover}, высота {alt} футов"
         if ctype:
             text += f" ({ctype})"
         parts.append(text)
@@ -478,8 +543,109 @@ def fmt_remarks(tokens) -> str:
     return "; ".join(out)
 
 
+def fmt_trend(trend: str, details: list[str]) -> str:
+    if not trend:
+        return ""
+    desc = TREND_DESC.get(trend, trend)
+    if not details:
+        return f"Тренд: {desc}"
+
+    time_part = ""
+    rest = []
+    i = 0
+    while i < len(details):
+        d = details[i]
+        if d in ("FM", "TL", "AT") and i + 1 < len(details):
+            time_part = f"{d} {details[i + 1]}"
+            i += 2
+            continue
+        rest.append(d)
+        i += 1
+
+    sub = parse_raw_metar(" ".join(rest)) if rest else None
+    sub_parts = []
+    if sub:
+        if sub["wind"]:
+            sub_parts.append(fmt_wind(sub["wind"]))
+        if sub["visibility_m"] is not None:
+            sub_parts.append(fmt_visibility(sub["visibility_m"]))
+        elif sub["visibility_sm"] is not None:
+            sub_parts.append(f"Видимость: {sub['visibility_sm']} миль")
+        if sub["weather"]:
+            sub_parts.append("Явления: " + ", ".join(fmt_weather(w) for w in sub["weather"]))
+        if sub["clouds"]:
+            sub_parts.append(fmt_clouds(sub["clouds"], sub["qbb_m"]))
+
+    line = f"Тренд: {desc}"
+    if time_part:
+        line += f" ({time_part})"
+    if sub_parts:
+        line += " — " + "; ".join(sub_parts)
+    return line
+
+
 # ------------------------------------------------------------
-# Главная функция
+# Обратить внимание
+# ------------------------------------------------------------
+def check_hazards(r: dict) -> list[str]:
+    warnings = []
+
+    if r["temp"] is not None and r["dewpoint"] is not None:
+        spread = r["temp"] - r["dewpoint"]
+        if spread < 3:
+            warnings.append("⚠️ Риск обледенения")
+
+    for w in r["weather"]:
+        base = w.lstrip("+-")
+        if base.startswith("TS") or base.startswith("VCTS"):
+            warnings.append(f"⛈️ Гроза: {w}")
+
+    if r["wind"]:
+        w = r["wind"]
+        speed = w["speed"]
+        gust = w["gust"]
+        if w["unit"] == "KT":
+            speed_ms = speed * 0.514444
+            gust_ms = gust * 0.514444 if gust else None
+        elif w["unit"] == "KMH":
+            speed_ms = speed / 3.6
+            gust_ms = gust / 3.6 if gust else None
+        else:
+            speed_ms = speed
+            gust_ms = gust
+        if gust_ms and gust_ms >= 15:
+            warnings.append(
+                f"💨 Сильные порывы ветра: до {gust} {WIND_UNIT.get(w['unit'], w['unit'])}"
+            )
+        elif speed_ms >= 12:
+            warnings.append(
+                f"💨 Сильный ветер: {speed} {WIND_UNIT.get(w['unit'], w['unit'])}"
+            )
+
+    if r["visibility_m"] is not None and r["visibility_m"] < 1000:
+        warnings.append(f"👁️ Низкая видимость: {r['visibility_m']} м (< 1000 м)")
+    elif r["visibility_sm"] is not None and r["visibility_sm"] < 0.5:
+        warnings.append(f"👁️ Низкая видимость: {r['visibility_sm']} миль")
+
+    for w in r["weather"]:
+        if w.startswith("+"):
+            warnings.append(f"🌧️ Сильные осадки: {fmt_weather(w)}")
+
+    for rm in r["remarks"]:
+        if rm == "WS":
+            warnings.append("✈️ В ремарках указан сдвиг ветра (WS)")
+
+    for rm in r["remarks"]:
+        if rm == "MT" and "OBSC" in r["remarks"]:
+            warnings.append("🏔️ Горы закрыты (MT OBSC)")
+        if rm == "OBST" and "OBSC" in r["remarks"]:
+            warnings.append("🚧 Препятствия закрыты (OBST OBSC)")
+
+    return warnings
+
+
+# ------------------------------------------------------------
+# Текстовый вывод (для тестов / inline)
 # ------------------------------------------------------------
 def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
     r = parse_raw_metar(metar_text)
@@ -491,6 +657,8 @@ def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
             title += f" — {station_name}"
         lines.append(title)
 
+    if r["time"]:
+        lines.append(f"Время: {fmt_obs_time(r['time'])}")
     if r["wind"]:
         lines.append(fmt_wind(r["wind"]))
     if r["visibility_m"] is not None:
@@ -507,7 +675,7 @@ def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
     if r["weather"]:
         lines.append("Погодные явления: " + ", ".join(fmt_weather(w) for w in r["weather"]))
     if r["clouds"]:
-        lines.append(fmt_clouds(r["clouds"]))
+        lines.append(fmt_clouds(r["clouds"], r["qbb_m"]))
     if r["temp"] is not None:
         t = f"Температура: {r['temp']}°C"
         if r["dewpoint"] is not None:
@@ -516,9 +684,78 @@ def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
     if r["pressure"]:
         lines.append(fmt_pressure(r["pressure"]))
     if r["trend"]:
-        lines.append(f"Тренд: {TREND_DESC.get(r['trend'], r['trend'])}")
+        lines.append(fmt_trend(r["trend"], r["trend_details"]))
     if r["remarks"]:
         lines.append("Ремарки: " + fmt_remarks(r["remarks"]))
+
+    warnings = check_hazards(r)
+    if warnings:
+        lines.append("")
+        lines.append("Обратить внимание:")
+        lines.extend(warnings)
+
+    return "\n".join(lines) if lines else "METAR разобран, но полей для отображения нет."
+
+
+# ------------------------------------------------------------
+# HTML-вывод с эмодзи (для Telegram)
+# ------------------------------------------------------------
+def decode_to_html(metar_text: str, station_name: str | None = None) -> str:
+    r = parse_raw_metar(metar_text)
+    esc = html_lib.escape
+
+    lines = []
+
+    if r["station"]:
+        title = f"🛫 <b>{esc(r['station'])}</b>"
+        if station_name:
+            title += f" — {esc(station_name)}"
+        lines.append(title)
+
+    if r["time"]:
+        lines.append(f"🕐 Время: {esc(fmt_obs_time(r['time']))}")
+
+    body = []
+    if r["wind"]:
+        body.append(f"💨 {esc(fmt_wind(r['wind']))}")
+    if r["visibility_m"] is not None:
+        body.append(f"👁️ {esc(fmt_visibility(r['visibility_m']))}")
+    elif r["visibility_sm"] is not None:
+        body.append(f"👁️ Видимость: {r['visibility_sm']} миль")
+    if r["rvr"]:
+        v = fmt_rvr(r["rvr"])
+        if v:
+            body.append(f"🛬 {esc(v)}")
+    if r["runway_state"]:
+        for rs in r["runway_state"]:
+            body.append(f"🛣️ {esc(fmt_runway_state(rs))}")
+    if r["weather"]:
+        body.append(
+            "🌦️ Явления: " + ", ".join(esc(fmt_weather(w)) for w in r["weather"])
+        )
+    if r["clouds"]:
+        body.append(f"☁️ {esc(fmt_clouds(r['clouds'], r['qbb_m']))}")
+    if r["temp"] is not None:
+        t = f"🌡️ Температура: {r['temp']}°C"
+        if r["dewpoint"] is not None:
+            t += f", точка росы: {r['dewpoint']}°C"
+        body.append(esc(t))
+    if r["pressure"]:
+        body.append(f"🧭 {esc(fmt_pressure(r['pressure']))}")
+    if r["trend"]:
+        body.append(f"📈 {esc(fmt_trend(r['trend'], r['trend_details']))}")
+    if r["remarks"]:
+        body.append(f"📝 Ремарки: {esc(fmt_remarks(r['remarks']))}")
+
+    if body:
+        lines.append("")
+        lines.extend(body)
+
+    warnings = check_hazards(r)
+    if warnings:
+        lines.append("")
+        lines.append("🚨 <b>Обратить внимание:</b>")
+        lines.extend(esc(w) for w in warnings)
 
     return "\n".join(lines) if lines else "METAR разобран, но полей для отображения нет."
 
@@ -526,8 +763,7 @@ def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
 # ------------------------------------------------------------
 # Запрос METAR из Aviation Weather Center
 # ------------------------------------------------------------
-async def fetch_metar(icao: str) -> tuple[str | None, str | None]:
-    """Возвращает (raw METAR, название станции)."""
+async def fetch_metar(icao: str) -> tuple[str | None, str | None, str | None]:
     url = "https://aviationweather.gov/api/data/metar"
     params = {"ids": icao, "format": "json"}
     headers = {"User-Agent": "metar-bot/1.0 (personal project)"}
@@ -535,12 +771,20 @@ async def fetch_metar(icao: str) -> tuple[str | None, str | None]:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(url, params=params, headers=headers)
             if resp.status_code == 204:
-                return None, None
+                return None, None, "Нет данных METAR для этого аэродрома."
+            if resp.status_code == 404:
+                return None, None, "Аэродром не найден."
+            if resp.status_code == 429:
+                return None, None, "Слишком много запросов. Попробуйте позже."
             resp.raise_for_status()
             data = resp.json()
             if not data:
-                return None, None
+                return None, None, "Нет данных METAR для этого аэродрома."
             item = data[0]
-            return item.get("rawOb"), item.get("name")
+            return item.get("rawOb"), item.get("name"), None
+    except httpx.TimeoutException:
+        return None, None, "Превышено время ожидания ответа сервиса."
+    except httpx.HTTPError:
+        return None, None, "Сервис погоды временно недоступен."
     except Exception:
-        return None, None
+        return None, None, "Не удалось получить METAR."
