@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import re
-import sys
+import sys, os
 from os import getenv
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from stats import get_stats, init_db, log_request, register_user
 
 load_dotenv()
 
-TOKEN = getenv("BOT_TOKEN")
+TOKEN = os.environ.get("TOKEN")
 dp = Dispatcher()
 
 BANNER_PATH = Path(__file__).parent / "banner.jpg"
