@@ -3,6 +3,8 @@
 """
 
 import re
+import httpx
+
 
 # ------------------------------------------------------------
 # 1. Облачность
@@ -22,6 +24,7 @@ CLOUD_TYPE = {
     "CB": "кучево-дождевые",
     "TCU": "мощно-кучевые",
 }
+
 
 # ------------------------------------------------------------
 # 2. Явления погоды
@@ -57,6 +60,28 @@ WEATHER_CODE = {
     "RE": "недавний",
 }
 
+COMPOUND_WEATHER = {
+    "FZDZ": "переохлаждённая морось",
+    "FZRA": "переохлаждённый дождь",
+    "FZFG": "переохлаждённый туман",
+    "TSRA": "гроза с дождём",
+    "TSSN": "гроза со снегом",
+    "TSGR": "гроза с градом",
+    "TSGS": "гроза с мелким градом",
+    "SHRA": "ливневой дождь",
+    "SHSN": "ливневой снег",
+    "SHGR": "ливневой град",
+    "SHGS": "ливневой мелкий град",
+    "BLSN": "низовая метель",
+    "BLSA": "низовая песчаная буря",
+    "BLDU": "низовая пыльная буря",
+    "DRSN": "позёмок снежный",
+    "DRSA": "позёмок песчаный",
+    "DRDU": "позёмок пыльный",
+    "VCSH": "ливневые вблизи",
+    "VCTS": "гроза вблизи",
+}
+
 INTENSITY = {
     "+": "сильный",
     "-": "слабый",
@@ -75,8 +100,9 @@ TREND_DESC = {
     "BECMG": "ожидаются устойчивые изменения",
 }
 
+
 # ------------------------------------------------------------
-# 3. Состояние ВПП (runway state)
+# 3. Состояние ВПП
 # ------------------------------------------------------------
 RUNWAY_COVERAGE = {
     "1": "менее 10% ВПП покрыто",
@@ -100,13 +126,15 @@ RUNWAY_DEPOSIT = {
     "/": "тип отложений не указан",
 }
 
+
 # ------------------------------------------------------------
-# 4. Ремарки (RMK)
+# 4. Ремарки
 # ------------------------------------------------------------
 REMARK_MT = {
     "OBSC": "закрыты",
     "CLR": "открыты",
 }
+
 
 # ------------------------------------------------------------
 # Парсер сырой строки METAR/SPECI
@@ -147,7 +175,7 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Ветер: dddffKT / dddffGggKT / dddffMPS / 00000KT / VRB03KT
+        # Ветер
         m = re.fullmatch(r"(\d{3}|VRB)(\d{2,3})(G\d{2,3})?(KT|MPS|KMH)", tok)
         if m:
             out["wind"] = {
@@ -165,7 +193,7 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Видимость в статутных милях: 10SM, 3SM, 1/2SM
+        # Видимость в милях: 10SM, 3SM, 1/2SM
         m = re.fullmatch(r"(\d+)(?:/(\d+))?SM", tok)
         if m and out["visibility_sm"] is None:
             if m.group(2):
@@ -188,13 +216,12 @@ def parse_raw_metar(text: str) -> dict:
         # Явления погоды
         if re.fullmatch(r"[+-]?[A-Z]{2,}", tok):
             base = tok.lstrip("+-")
-            # проверяем, что это действительно код явления (начинается с известного кода)
-            if any(base.startswith(k) for k in WEATHER_CODE):
+            if base in COMPOUND_WEATHER or any(base.startswith(k) for k in WEATHER_CODE):
                 out["weather"].append(tok)
                 i += 1
                 continue
 
-        # Облачность: OVC003, FEW250, SCT023CB, VV001
+        # Облачность
         m = re.fullmatch(r"(FEW|SCT|BKN|OVC|VV)(\d{3})(CB|TCU)?", tok)
         if m:
             out["clouds"].append({
@@ -216,7 +243,7 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # Давление Q/A
+        # Давление
         m = re.fullmatch(r"([QA])(\d{4})", tok)
         if m:
             out["pressure"] = {"type": m.group(1), "value": m.group(2)}
@@ -229,7 +256,7 @@ def parse_raw_metar(text: str) -> dict:
             i += 1
             continue
 
-        # RMK — всё после RMK
+        # RMK
         if tok == "RMK":
             out["remarks"] = tokens[i + 1:]
             break
@@ -265,7 +292,22 @@ def fmt_weather(code: str) -> str:
         intensity = INTENSITY["-"]
         code = code[1:]
 
-    desc = WEATHER_CODE.get(code, code)
+    if code in COMPOUND_WEATHER:
+        desc = COMPOUND_WEATHER[code]
+    else:
+        # составное из двухбуквенных кодов
+        parts = []
+        rest = code
+        while rest:
+            two = rest[:2]
+            if two in WEATHER_CODE:
+                parts.append(WEATHER_CODE[two])
+                rest = rest[2:]
+            else:
+                parts.append(rest)
+                break
+        desc = " ".join(parts) if parts else code
+
     return f"{intensity} {desc}".strip() if intensity else desc
 
 
@@ -298,7 +340,6 @@ def fmt_pressure(p) -> str:
 
 
 def fmt_rvr(rvr_list) -> str:
-    """RVR: R12/6200, R12/M0050U, R24L/P2000D."""
     out = []
     for r in rvr_list:
         m = re.fullmatch(r"R(\d{2}[LCR]?)/([MP])?(\d{4})([UDN])?", r)
@@ -307,8 +348,6 @@ def fmt_rvr(rvr_list) -> str:
             continue
         rwy, prefix, val, trend = m.groups()
         val_m = int(val)
-        if val_m == 0:
-            val_m = 0
         desc = f"ВПП {rwy}: {val_m} м"
         if prefix == "M":
             desc += " (менее)"
@@ -360,7 +399,6 @@ def fmt_friction(code: str) -> str:
 
 
 def fmt_runway_state(token: str) -> str:
-    """Состояние ВПП: R12/620142 (8 знаков после R)."""
     m = re.fullmatch(
         r"R(\d{2}[LCR]?|\d{2})/([0-9/])([0-9/])([0-9/]{2})([0-9/]{2})",
         token,
@@ -443,12 +481,16 @@ def fmt_remarks(tokens) -> str:
 # ------------------------------------------------------------
 # Главная функция
 # ------------------------------------------------------------
-def decode_to_russian(metar_text: str) -> str:
+def decode_to_russian(metar_text: str, station_name: str | None = None) -> str:
     r = parse_raw_metar(metar_text)
     lines = []
 
     if r["station"]:
-        lines.append(f"Станция: {r['station']}")
+        title = f"Станция: {r['station']}"
+        if station_name:
+            title += f" — {station_name}"
+        lines.append(title)
+
     if r["wind"]:
         lines.append(fmt_wind(r["wind"]))
     if r["visibility_m"] is not None:
@@ -463,9 +505,7 @@ def decode_to_russian(metar_text: str) -> str:
         for rs in r["runway_state"]:
             lines.append(fmt_runway_state(rs))
     if r["weather"]:
-        lines.append(
-            "Погодные явления: " + ", ".join(fmt_weather(w) for w in r["weather"])
-        )
+        lines.append("Погодные явления: " + ", ".join(fmt_weather(w) for w in r["weather"]))
     if r["clouds"]:
         lines.append(fmt_clouds(r["clouds"]))
     if r["temp"] is not None:
@@ -481,3 +521,26 @@ def decode_to_russian(metar_text: str) -> str:
         lines.append("Ремарки: " + fmt_remarks(r["remarks"]))
 
     return "\n".join(lines) if lines else "METAR разобран, но полей для отображения нет."
+
+
+# ------------------------------------------------------------
+# Запрос METAR из Aviation Weather Center
+# ------------------------------------------------------------
+async def fetch_metar(icao: str) -> tuple[str | None, str | None]:
+    """Возвращает (raw METAR, название станции)."""
+    url = "https://aviationweather.gov/api/data/metar"
+    params = {"ids": icao, "format": "json"}
+    headers = {"User-Agent": "metar-bot/1.0 (personal project)"}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code == 204:
+                return None, None
+            resp.raise_for_status()
+            data = resp.json()
+            if not data:
+                return None, None
+            item = data[0]
+            return item.get("rawOb"), item.get("name")
+    except Exception:
+        return None, None
